@@ -10,31 +10,62 @@ function connectionString (){
   else return `mongodb://${process.env.MONGODB_HOST}/${process.env.MONGODB_DATABASE}`;
 }
 
-mongoose.connect(connectionString(), {});
+// Track connection state
+let isConnected = false;
+
+async function connectWithRetry() {
+  try {
+    await mongoose.connect(connectionString(), {
+      serverSelectionTimeoutMS: 5000, // Timeout after 5s instead of 30s
+    });
+  } catch (err) {
+    logger.error(`MongoDB connection failed: ${err.message}`, true);
+    logger.info('App will continue without database. Retrying connection in 30 seconds...');
+    setTimeout(connectWithRetry, 30000);
+  }
+}
+
+// Start connection attempt (non-blocking)
+connectWithRetry();
 
 const db = mongoose.connection;
 
 db.on('error', (e)=> {
-  logger.error(e.toString(), true);
-  logger.error(e.stack, true);
-  process.exit(999);
+  logger.error(`MongoDB error: ${e.message}`, true);
+  isConnected = false;
+  // Don't exit - let the app continue running
+});
+
+db.on('disconnected', () => {
+  logger.warn('MongoDB disconnected. Attempting to reconnect...');
+  isConnected = false;
+});
+
+db.on('reconnected', () => {
+  logger.info('MongoDB reconnected');
+  isConnected = true;
 });
 
 db.once('open', async function() {
   logger.info('DB Connected Successfully');
+  isConnected = true;
   logger.info('Seeding tags');
   process.emit('db-connected');
 
-  const Tag = require('./models/tag');
-  const posService = require('./services/post');
-  await tags.map((t)=>{
-    const tag = new Tag({...t, _id: t.value});
-    tag.save()
-      .then((_d)=>true)
-      .catch(_e=>false);
-
-  });
-  await posService.buildTopTags();
+  try {
+    const Tag = require('./models/tag');
+    const posService = require('./services/post');
+    await Promise.all(tags.map(async (t) => {
+      const tag = new Tag({...t, _id: t.value});
+      return tag.save().catch(_e => false);
+    }));
+    await posService.buildTopTags();
+  } catch (seedError) {
+    logger.error(`Failed to seed tags: ${seedError.message}`, true);
+  }
 });
+
+// Export connection status checker
+mongoose.isConnected = () => isConnected;
 
 module.exports = mongoose;
